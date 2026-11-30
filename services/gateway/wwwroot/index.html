@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Feed demo - CDC + Flink</title>
+<style>
+  body { font-family: -apple-system, Arial, sans-serif; margin: 0; background: #fff; color: #0f172a; }
+  header { padding: 12px 24px; border-bottom: 3px solid #16a34a; display: flex; gap: 14px; align-items: center; position: sticky; top: 0; background: #fff; z-index: 2; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0; }
+  #src { padding: 4px 10px; border-radius: 99px; font-size: 13px; font-weight: 600; }
+  .random { background: #f1f5f9; color: #475569; } .flink { background: #dcfce7; color: #15803d; }
+  .stat { font-size: 13px; color: #475569; }
+  button { cursor: pointer; border: 1px solid #16a34a; background: #fff; color: #15803d; border-radius: 8px; padding: 5px 10px; font-size: 13px; }
+  button.skip { border-color: #94a3b8; color: #64748b; }
+  button:disabled { background: #16a34a; color: #fff; cursor: default; }
+  input { border: 1px solid #16a34a; border-radius: 8px; padding: 6px 10px; width: 110px; }
+  #interests { padding: 12px 24px 4px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px 14px; }
+  .bar { font-size: 12px; } .bar div { height: 8px; background: #16a34a; border-radius: 4px; transition: width .6s; margin-top: 3px; }
+  #signals { padding: 4px 24px 10px; font-size: 13px; color: #475569; }
+  #signals b { color: #15803d; } #signals i { color: #b91c1c; font-style: normal; }
+  #feed { padding: 8px 24px 40px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .cat { font-size: 12px; font-weight: 700; text-transform: uppercase; color: #15803d; }
+  .title { font-size: 15px; min-height: 40px; } .meta { font-size: 12px; color: #64748b; }
+  .btns { display: flex; gap: 6px; }
+  #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #16a34a; color: #fff; padding: 8px 18px; border-radius: 99px; display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Your feed</h1><span id="src"></span><span class="stat" id="stats"></span>
+  <span style="margin-left:auto">user (token):</span>
+  <input id="user"><button id="switch">Switch user</button>
+</header>
+<div id="interests"></div>
+<div id="signals"></div>
+<div id="feed"></div>
+<div id="sentinel" style="height:1px"></div>
+<div id="toast">Feed rebuilt by Flink</div>
+<script>
+// the "token": Authorization: Bearer <user>. The gateway forwards it to the feed, posts, likes and views services.
+let user = localStorage.user || (localStorage.user = 'user-' + Math.random().toString(36).slice(2, 6));
+const input = document.getElementById('user'); input.value = user;
+document.getElementById('switch').onclick = () => { localStorage.user = input.value.trim() || user; location.reload(); };
+
+async function gql(query, variables) {
+  const r = await fetch('/graphql', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + user },
+    body: JSON.stringify({ query, variables }) });
+  const j = await r.json();
+  if (j.errors) throw new Error(j.errors[0].message);
+  return j.data;
+}
+const FEED = `query($cursor: String, $first: Int) { feed(cursor: $cursor, first: $first) {
+  nextCursor source version reset likes likesCounted duplicates
+  interests { category percent } signals { category watched skipped }
+  items { likeCount likedByMe post { id title category author } } } }`;
+
+let cursor = null, version = null, stamp = '', loading = false, shown = 0;
+
+function card(it) {
+  const d = document.createElement('div'); d.className = 'card';
+  d.innerHTML = `<div class="cat">${it.post.category}</div><div class="title">${it.post.title}</div>
+    <div class="meta">@${it.post.author} · ${it.likeCount} likes</div>
+    <div class="btns"><button data-a="like">&#9829; Like</button><button data-a="watch">&#9654; Watched</button><button data-a="skip" class="skip">&#10005; Skip</button></div>`;
+  d.querySelectorAll('button').forEach(b => b.onclick = async () => {
+    const a = b.dataset.a;
+    await gql(a === 'like' ? 'mutation($id: UUID!) { like(postId: $id) }' : 'mutation($id: UUID!, $a: String!) { view(postId: $id, action: $a) }',
+              { id: it.post.id, a });
+    b.textContent += ' ✓'; watchRebuild();
+  });
+  return d;
+}
+function renderMeta(f) {
+  const s = document.getElementById('src');
+  s.textContent = f.source === 'flink' ? 'personalized by Flink' : 'cold start: random';
+  s.className = f.source;
+  document.getElementById('stats').textContent =
+    `likes ${f.likes} (counted ${f.likesCounted}, every 2nd) · duplicates dropped ${f.duplicates} · ${shown} posts loaded`;
+  document.getElementById('interests').innerHTML = f.interests.length
+    ? f.interests.map(i => `<div class="bar">${i.category} ${i.percent}%<div style="width:${i.percent}%"></div></div>`).join('')
+    : '<div class="bar" style="grid-column:1/-1">No signals yet: the feed is random. Like, watch or skip a post.</div>';
+  document.getElementById('signals').innerHTML = f.signals.length
+    ? 'Last 5 minutes: ' + f.signals.map(x => `${x.category} <b>+${x.watched}</b>/<i>-${x.skipped}</i>`).join(' · ')
+    : 'Last 5 minutes: no watches or skips';
+}
+async function loadMore(reset) {
+  if (loading) return; loading = true;
+  try {
+    if (reset) { cursor = null; shown = 0; document.getElementById('feed').innerHTML = ''; }
+    const { feed } = await gql(FEED, { cursor, first: 20 });
+    if (feed.reset) { shown = 0; document.getElementById('feed').innerHTML = ''; }
+    version = feed.version; cursor = feed.nextCursor;
+    const box = document.getElementById('feed');
+    feed.items.forEach(it => box.appendChild(card(it)));
+    shown += feed.items.length; renderMeta(feed);
+    stamp = feed.version + '|' + feed.likes + '|' + feed.duplicates;
+  } finally { loading = false; }
+}
+// after an event Flink needs a moment: poll the first page until something changes, then reload from the top
+async function watchRebuild() {
+  const old = stamp;
+  for (let i = 0; i < 20; i++) {
+    await new Promise(r => setTimeout(r, 700));
+    const { feed } = await gql(FEED, { cursor: null, first: 1 });
+    const now = feed.version + '|' + feed.likes + '|' + feed.duplicates;
+    if (now !== old) {
+      if (feed.version !== version) {
+        const t = document.getElementById('toast'); t.style.display = 'block'; setTimeout(() => t.style.display = 'none', 1800);
+        window.scrollTo(0, 0); return loadMore(true);
+      }
+      renderMeta(feed); stamp = now; return;   // counters changed, the buffer did not
+    }
+  }
+}
+new IntersectionObserver(es => { if (es[0].isIntersecting) loadMore(false); }, { rootMargin: '600px' })
+  .observe(document.getElementById('sentinel'));
+loadMore(true);
+</script>
+</body>
+</html>
